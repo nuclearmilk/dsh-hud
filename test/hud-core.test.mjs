@@ -14,6 +14,8 @@ const {
   clampToDisplays,
   createControlServer,
   createEventStore,
+  createSeqDeduper,
+  createWindowSurfaceGuard,
   cleanFontName
 } = hudCore;
 
@@ -847,4 +849,162 @@ test('createEventStore resolves DSH subagent names from parent subagent call/act
   store.handleSessionEvent(childPreset, { type: 'turn/start' });
   const presetEnd = store.handleSessionEvent(childPreset, { type: 'turn/end', data: { reason: 'done' } });
   assert.equal(presetEnd.find((e) => e.kind === 'notify').payload.event.data.text, '子代理 reviewer 已完成');
+});
+
+test('createSeqDeduper drops same-epoch duplicates but accepts new eventStore epoch even with lower seq', () => {
+  const deduper = createSeqDeduper();
+
+  assert.equal(deduper.accept({ epoch: 'ep-1', seq: 1000 }), true);
+  assert.equal(deduper.accept({ epoch: 'ep-1', seq: 1000 }), false);
+  assert.equal(deduper.accept({ epoch: 'ep-1', seq: 999 }), false);
+  assert.equal(deduper.accept({ epoch: 'ep-1', seq: 1001 }), true);
+
+  // Plugin reload / NTP clock rollback starts a new epoch with lower seq -> must be accepted!
+  assert.equal(deduper.accept({ epoch: 'ep-2', seq: 500 }), true);
+  assert.equal(deduper.accept({ epoch: 'ep-2', seq: 500 }), false);
+  assert.equal(deduper.accept({ epoch: 'ep-2', seq: 501 }), true);
+
+  // Legacy items without epoch continue monotonic seq dedup
+  assert.equal(deduper.accept({ seq: 501 }), false);
+  assert.equal(deduper.accept({ seq: 502 }), true);
+  assert.equal(deduper.accept({ kind: 'testBubble' }), true);
+});
+
+test('createEventStore attaches epoch, truncates oversized assistant text, and handles null primary display in computeWindowBounds', () => {
+  const store = createEventStore({ maxEvents: 10, initialSeq: 50, epoch: 'test-epoch' });
+  const root = { id: 'root-big', header: { origin: 'root' } };
+  store.handleSessionEvent(root, { type: 'turn/start' });
+  store.handleSessionEvent(root, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'A'.repeat(2000) }] } }
+  });
+  const ended = store.handleSessionEvent(root, { type: 'turn/end', data: { reason: 'done' } });
+  const notify = ended.find((e) => e.kind === 'notify');
+  assert.equal(notify.epoch, 'test-epoch');
+  assert.equal(notify.payload.event.data.text.length, 600);
+
+  // computeWindowBounds must not throw when screen.getPrimaryDisplay() transiently returns null/undefined
+  const emptyScreen = { getPrimaryDisplay: () => null, getAllDisplays: () => [] };
+  const bounds = computeWindowBounds({ screenPosition: 'right' }, emptyScreen);
+  assert.equal(bounds.width, 380);
+  assert.equal(bounds.height, 680);
+  assert.equal(Number.isFinite(bounds.x), true);
+  assert.equal(Number.isFinite(bounds.y), true);
+});
+
+test('createWindowSurfaceGuard restores hidden/minimized/demoted windows and recreates crashed renderers with budget cap', () => {
+  let fakeNow = 10_000;
+  let visible = false;
+  let minimized = true;
+  let alwaysOnTop = false;
+  let destroyed = false;
+  let crashed = false;
+  const ops = [];
+  const recreateReasons = [];
+
+  const mockWin = {
+    isDestroyed: () => destroyed,
+    isMinimized: () => minimized,
+    restore: () => {
+      minimized = false;
+      ops.push('restore');
+    },
+    isVisible: () => visible,
+    showInactive: () => {
+      visible = true;
+      ops.push('showInactive');
+    },
+    isAlwaysOnTop: () => alwaysOnTop,
+    setAlwaysOnTop: (flag, level) => {
+      alwaysOnTop = flag;
+      ops.push(`setAlwaysOnTop:${flag}:${level || ''}`);
+    },
+    setVisibleOnAllWorkspaces: () => {},
+    moveTop: () => ops.push('moveTop'),
+    webContents: {
+      isDestroyed: () => destroyed,
+      isCrashed: () => crashed
+    }
+  };
+
+  const guard = createWindowSurfaceGuard({
+    getWindow: () => mockWin,
+    applyIgnoreMouseEvents: () => ops.push('applyIgnoreMouse'),
+    updateWindowPosition: () => ops.push('reposition'),
+    onNeedsRecreate: (reason) => recreateReasons.push(reason),
+    reassertIntervalMs: 15_000,
+    recoveryWindowMs: 60_000,
+    maxRecoveriesInWindow: 2,
+    now: () => fakeNow
+  });
+
+  // 1. Minimized + hidden + lost alwaysOnTop -> restores, shows inactive, toggles topmost, re-applies click-through
+  assert.equal(guard.ensureVisibleAndOnTop(), true);
+  assert.equal(minimized, false);
+  assert.equal(visible, true);
+  assert.equal(alwaysOnTop, true);
+  assert.deepEqual(ops, [
+    'restore',
+    'showInactive',
+    'setAlwaysOnTop:false:',
+    'setAlwaysOnTop:true:screen-saver',
+    'moveTop',
+    'applyIgnoreMouse'
+  ]);
+
+  // 2. Rapid subsequent event within interval does NOT spam setAlwaysOnTop
+  ops.length = 0;
+  fakeNow += 2_000;
+  assert.equal(guard.ensureVisibleAndOnTop(), true);
+  assert.deepEqual(ops, []);
+
+  // 3. Force reassert + reposition (e.g. after Windows sleep/unlock) toggles topmost & repositions
+  assert.equal(guard.ensureVisibleAndOnTop({ forceReassert: true, reposition: true }), true);
+  assert.deepEqual(ops, [
+    'reposition',
+    'setAlwaysOnTop:false:',
+    'setAlwaysOnTop:true:screen-saver',
+    'moveTop',
+    'applyIgnoreMouse'
+  ]);
+
+  // 4. Crashed renderer triggers recreate up to budget cap, then pauses until window expires
+  crashed = true;
+  assert.equal(guard.ensureVisibleAndOnTop(), false);
+  assert.equal(guard.ensureVisibleAndOnTop(), false);
+  assert.equal(guard.ensureVisibleAndOnTop(), false);
+  assert.equal(recreateReasons.length, 2);
+
+  fakeNow += 61_000;
+  assert.equal(guard.ensureVisibleAndOnTop(), false);
+  assert.equal(recreateReasons.length, 3);
+});
+
+test('createControlServer exposes authenticated GET /api/health', async () => {
+  const token = 'health-secret';
+  const server = createControlServer({
+    token,
+    getConfig: () => ({ ...DEFAULT_CONFIG }),
+    onConfigPatch: async () => ({ ...DEFAULT_CONFIG }),
+    getHealth: () => ({ ok: true, windowAlive: true, rendererReady: true, visible: true, alwaysOnTop: true })
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const unauth = await httpReq({ port, method: 'GET', pathname: '/api/health' });
+    assert.equal(unauth.status, 401);
+
+    const ok = await httpReq({
+      port,
+      method: 'GET',
+      pathname: '/api/health',
+      headers: { 'X-DSH-HUD-Token': token }
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.ok, true);
+    assert.equal(ok.json.windowAlive, true);
+    assert.equal(ok.json.alwaysOnTop, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

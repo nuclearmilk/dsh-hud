@@ -533,12 +533,15 @@
       return `"${safe}", -apple-system, sans-serif`;
     }
 
+    const graphemeSegmenter = (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function')
+      ? (() => { try { return new Intl.Segmenter('zh', { granularity: 'grapheme' }); } catch (e) { return null; } })()
+      : null;
+
     function splitGraphemes(text) {
       const str = String(text ?? '');
-      if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      if (graphemeSegmenter) {
         try {
-          const seg = new Intl.Segmenter('zh', { granularity: 'grapheme' });
-          return Array.from(seg.segment(str), (item) => item.segment);
+          return Array.from(graphemeSegmenter.segment(str), (item) => item.segment);
         } catch (e) {}
       }
       return Array.from(str);
@@ -1072,7 +1075,11 @@
     }
 
     hudBridge.onConfigUpdated((cfg) => {
-      applyConfig(cfg);
+      try {
+        applyConfig(cfg);
+      } catch (err) {
+        try { console.error('[dsh-hud] applyConfig error:', err); } catch (_e) {}
+      }
     });
 
     let lastAlternatingSide = 'right';
@@ -1238,6 +1245,7 @@
     ];
 
     hudBridge.onEvent((data) => {
+      try {
       if (!data || typeof data !== 'object') return;
 
       if (data.type === 'testBubble') {
@@ -1351,6 +1359,9 @@
             duration: Number(currentConfig.duration) || 8500
           });
         }
+      }
+      } catch (err) {
+        try { console.error('[dsh-hud] onEvent error:', err); } catch (_e) {}
       }
     });
 

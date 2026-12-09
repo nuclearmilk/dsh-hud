@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import hudCore from '../lib/hud-core.cjs';
-import { inject, checkRequestAccess, registerHudRoutes, createHudEventPusher } from '../lib/index.js';
+import { inject, checkRequestAccess, registerHudRoutes, createHudEventPusher, createHudSupervisor } from '../lib/index.js';
 
 const { createEventStore, createControlServer, DEFAULT_CONFIG } = hudCore;
 
@@ -172,5 +172,127 @@ test('createHudEventPusher buffers events while control server is offline and fl
   } finally {
     pusher.dispose();
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('createHudEventPusher preserves new events arriving during full-queue in-flight flush and reports delivery failures', async () => {
+  let resolveFirst = null;
+  const deliveredSeqs = [];
+  const failures = [];
+  let mode = 'defer-first';
+
+  const pusher = createHudEventPusher({
+    maxQueue: 3,
+    postJson: async ({ body }) => {
+      if (mode === 'defer-first') {
+        mode = 'ok';
+        await new Promise((r) => { resolveFirst = r; });
+        for (const it of body.items) deliveredSeqs.push(it.seq);
+        return 200;
+      }
+      if (mode === 'fail-401') {
+        return 401;
+      }
+      if (mode === 'fail-413') {
+        mode = 'ok';
+        return 413;
+      }
+      for (const it of body.items) deliveredSeqs.push(it.seq);
+      return 200;
+    },
+    onDeliveryFailure: (info) => failures.push(info)
+  });
+
+  try {
+    // Item 1 starts in-flight immediately; enqueue 2, 3, 4, 5 while 1 is in flight (maxQueue=3 evicts 1 and 2!)
+    pusher.enqueue({ kind: 'workStatus', seq: 1 });
+    pusher.enqueue({ kind: 'workStatus', seq: 2 });
+    pusher.enqueue({ kind: 'workStatus', seq: 3 });
+    pusher.enqueue({ kind: 'workStatus', seq: 4 });
+    pusher.enqueue({ kind: 'workStatus', seq: 5 });
+    assert.equal(pusher.pendingCount, 3); // [3, 4, 5]
+
+    // Finish first in-flight request (which only sent [1]) -> items 3, 4, 5 must NOT be spliced out!
+    resolveFirst();
+    for (let i = 0; i < 30 && pusher.pendingCount > 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(deliveredSeqs, [1, 3, 4, 5]);
+
+    // 413 drops poisoned payload instead of blocking later items
+    mode = 'fail-413';
+    pusher.enqueue({ kind: 'workStatus', seq: 6 });
+    for (let i = 0; i < 20 && pusher.pendingCount > 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(pusher.pendingCount, 0);
+
+    // 401 notifies delivery failure callback
+    mode = 'fail-401';
+    pusher.enqueue({ kind: 'workStatus', seq: 7 });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(failures.length >= 1, true);
+    assert.equal(failures[0].status, 401);
+  } finally {
+    pusher.dispose();
+  }
+});
+
+test('createHudSupervisor auto-respawns after unexpected exit, heals 401/offline delivery, and stops after dispose', async () => {
+  let fakeNow = 100_000;
+  let running = false;
+  const spawnCalls = [];
+
+  const sup = createHudSupervisor({
+    isRunning: () => running,
+    spawnHud: async ({ forceRetire, reason }) => {
+      spawnCalls.push({ forceRetire, reason, at: fakeNow });
+      running = true;
+      return true;
+    },
+    baseBackoffMs: 25,
+    maxBackoffMs: 100,
+    healthyWindowMs: 5_000,
+    crashWindowMs: 10_000,
+    maxRapidExits: 3,
+    deliveryRecoveryCooldownMs: 2_000,
+    now: () => fakeNow
+  });
+
+  try {
+    // Initial spawn
+    await sup.ensure({ reason: 'initial' });
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(running, true);
+
+    // Unexpected crash -> auto-respawns after backoff
+    running = false;
+    assert.equal(sup.onProcessExit({ code: 1, signal: null }), true);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(spawnCalls.length, 2);
+    assert.equal(spawnCalls[1].reason, 'auto-respawn');
+    assert.equal(running, true);
+
+    // 401 token mismatch while process still appears alive -> triggers forceRetire recovery
+    fakeNow += 3_000;
+    assert.equal(sup.onDeliveryFailure({ status: 401, consecutiveFailures: 1 }), true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(spawnCalls.length, 3);
+    assert.equal(spawnCalls[2].forceRetire, true);
+
+    // Rapid crash loop hits maxRapidExits and pauses auto-respawn
+    running = false;
+    sup.onProcessExit({ code: 1 });
+    sup.onProcessExit({ code: 1 });
+    assert.equal(sup.onProcessExit({ code: 1 }), false);
+
+    // Deliberate dispose prevents any future respawn
+    sup.dispose();
+    running = false;
+    assert.equal(sup.onProcessExit({ code: 0 }), false);
+    assert.equal(sup.onDeliveryFailure({ status: 0, consecutiveFailures: 5 }), false);
+    assert.equal(sup.nudgeRecovery('control-info'), false);
+  } finally {
+    sup.dispose();
   }
 });

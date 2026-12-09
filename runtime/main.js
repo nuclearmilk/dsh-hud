@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, screen, ipcMain } = require('electron');
+const { app, BrowserWindow, screen, ipcMain, powerMonitor } = require('electron');
 const path = require('path');
 const http = require('http');
 const { exec } = require('child_process');
@@ -13,19 +13,47 @@ const {
   readStoredControlToken,
   writeStoredControlToken,
   isPidAlive,
+  appendDiagnosticLog,
   loadConfig,
   writeConfigFile,
   clampToDisplays,
   computeWindowBounds,
   getSystemFonts,
-  createControlServer
+  createControlServer,
+  createSeqDeduper,
+  createWindowSurfaceGuard
 } = require('../lib/hud-core.cjs');
 
 let mainWindow = null;
 let controlServer = null;
 let dragSaveTimer = null;
 let parentWatchTimer = null;
+let displayDebounceTimer = null;
+let powerResumeTimer = null;
+let recreateTimer = null;
+let unresponsiveTimer = null;
+let pingTimer = null;
+let pingSeq = 0;
+let pendingPingId = 0;
+let lastEventDeliveredAt = 0;
+let rendererReady = false;
+let isQuitting = false;
+let isRecreatingWindow = false;
 let displayListenersBound = false;
+let systemListenersBound = false;
+const seqDeduper = createSeqDeduper();
+
+function hudLog(message) {
+  appendDiagnosticLog(`[runtime] ${message}`);
+}
+
+process.on('uncaughtException', (err) => {
+  hudLog(`uncaughtException: ${err?.stack || err?.message || err}`);
+});
+
+process.on('unhandledRejection', (reason) => {
+  hudLog(`unhandledRejection: ${reason?.stack || reason?.message || reason}`);
+});
 
 const CONTROL_PORT = getControlPort();
 const CONTROL_TOKEN = process.env.DSH_HUD_CONTROL_TOKEN || readStoredControlToken() || (() => {
@@ -57,17 +85,116 @@ function scheduleDragSave() {
 
 function updateWindowPosition() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const bounds = computeWindowBounds(hudConfig, screen, { width: WIN_WIDTH, height: WIN_HEIGHT });
-  mainWindow.setBounds(bounds);
+  try {
+    const bounds = computeWindowBounds(hudConfig, screen, { width: WIN_WIDTH, height: WIN_HEIGHT });
+    mainWindow.setBounds(bounds);
+  } catch (e) {
+    hudLog(`updateWindowPosition error: ${e?.message ?? e}`);
+  }
 }
 
 function applyIgnoreMouseEvents() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (hudConfig.isMovable) {
-    mainWindow.setIgnoreMouseEvents(false);
-  } else {
-    mainWindow.setIgnoreMouseEvents(true, { forward: true });
+  try {
+    if (hudConfig.isMovable) {
+      mainWindow.setIgnoreMouseEvents(false);
+    } else {
+      mainWindow.setIgnoreMouseEvents(true, { forward: true });
+    }
+  } catch (e) {}
+}
+
+function clearPendingPing() {
+  pendingPingId = 0;
+  if (pingTimer) {
+    clearTimeout(pingTimer);
+    pingTimer = null;
   }
+}
+
+function scheduleWindowRecreate(reason, delayMs = 350) {
+  if (isQuitting || recreateTimer) return;
+  hudLog(`scheduling window recreate reason=${reason} delayMs=${delayMs}`);
+  clearPendingPing();
+  if (unresponsiveTimer) {
+    clearTimeout(unresponsiveTimer);
+    unresponsiveTimer = null;
+  }
+  rendererReady = false;
+  isRecreatingWindow = true;
+
+  const oldWin = mainWindow;
+  mainWindow = null;
+  if (oldWin && !oldWin.isDestroyed()) {
+    try { oldWin.destroy(); } catch (e) {}
+  }
+
+  recreateTimer = setTimeout(() => {
+    recreateTimer = null;
+    if (isQuitting) {
+      isRecreatingWindow = false;
+      return;
+    }
+    try {
+      createWindow();
+    } catch (err) {
+      hudLog(`recreateWindow failed: ${err?.message ?? err}`);
+    } finally {
+      isRecreatingWindow = false;
+    }
+  }, delayMs);
+}
+
+const surfaceGuard = createWindowSurfaceGuard({
+  getWindow: () => mainWindow,
+  applyIgnoreMouseEvents,
+  updateWindowPosition,
+  onNeedsRecreate: (reason) => scheduleWindowRecreate(reason, reason === 'gpu-process-gone' ? 1000 : 350)
+});
+
+function probeRendererLiveness(reason) {
+  if (isQuitting || !rendererReady || !surfaceGuard.isWindowHealthy()) return;
+  if (pendingPingId) return;
+  pingSeq += 1;
+  const id = pingSeq;
+  pendingPingId = id;
+  try {
+    mainWindow.webContents.send(CHANNELS.PING, id);
+  } catch (e) {
+    clearPendingPing();
+    surfaceGuard.requestRecreate(`ping-send-failed:${reason}`);
+    return;
+  }
+  pingTimer = setTimeout(() => {
+    pingTimer = null;
+    if (pendingPingId !== id) return;
+    pendingPingId = 0;
+    hudLog(`renderer ping timeout (${reason})`);
+    surfaceGuard.requestRecreate(`renderer-ping-timeout:${reason}`);
+  }, 4000);
+}
+
+function scheduleDisplayRecovery(source) {
+  if (isQuitting) return;
+  if (displayDebounceTimer) clearTimeout(displayDebounceTimer);
+  displayDebounceTimer = setTimeout(() => {
+    displayDebounceTimer = null;
+    if (isQuitting) return;
+    hudLog(`surface recovery via ${source}`);
+    surfaceGuard.ensureVisibleAndOnTop({ forceReassert: true, reposition: true });
+  }, 400);
+}
+
+function schedulePowerRecovery(source) {
+  if (isQuitting) return;
+  if (powerResumeTimer) clearTimeout(powerResumeTimer);
+  powerResumeTimer = setTimeout(() => {
+    powerResumeTimer = null;
+    if (isQuitting) return;
+    hudLog(`power recovery via ${source}`);
+    const ok = surfaceGuard.ensureVisibleAndOnTop({ forceReassert: true, reposition: true });
+    if (ok) probeRendererLiveness(source);
+  }, 1200);
 }
 
 function saveConfigPatch(patch) {
@@ -100,21 +227,38 @@ function startLocalControlServer() {
     getConfig: () => hudConfig,
     onConfigPatch: (patch) => saveConfigPatch(patch),
     onTestBubble: ({ text, mode }) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send(CHANNELS.EVENT, {
-          type: 'testBubble',
-          text,
-          mode: mode || 'preview',
-          timestamp: Date.now()
-        });
+      const payload = {
+        type: 'testBubble',
+        text,
+        mode: mode || 'preview',
+        timestamp: Date.now()
+      };
+      if (rendererReady && surfaceGuard.ensureVisibleAndOnTop({ forceReassert: true })) {
+        try {
+          mainWindow.webContents.send(CHANNELS.EVENT, payload);
+          return;
+        } catch (e) {
+          surfaceGuard.requestRecreate('test-bubble-send-failed');
+        }
       }
+      pendingPushedEvents.push({ kind: 'testBubble', payload });
+      if (pendingPushedEvents.length > 50) pendingPushedEvents.shift();
     },
     onEvent: (item) => handlePushedEvent(item),
     onQuit: () => {
+      isQuitting = true;
       setTimeout(() => {
         try { app.quit(); } catch (e) {}
       }, 50);
     },
+    getHealth: () => ({
+      ok: true,
+      windowAlive: surfaceGuard.isWindowHealthy(),
+      rendererReady,
+      visible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+      alwaysOnTop: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isAlwaysOnTop()),
+      uptimeSec: Math.round(process.uptime())
+    }),
     getFonts: getSystemFonts
   });
 
@@ -133,6 +277,13 @@ function bindDragIpcOnce() {
   ipcMain.removeAllListeners(CHANNELS.DRAG_MOVE);
   ipcMain.removeAllListeners(CHANNELS.DRAG_END);
   ipcMain.removeAllListeners(CHANNELS.DRAGGED_LEGACY);
+  ipcMain.removeAllListeners(CHANNELS.PONG);
+
+  ipcMain.on(CHANNELS.PONG, (_event, pingId) => {
+    if (pingId && pingId === pendingPingId) {
+      clearPendingPing();
+    }
+  });
 
   ipcMain.on(CHANNELS.DRAG_MOVE, (_event, pos) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -176,9 +327,11 @@ function bindDragIpcOnce() {
 }
 
 function createWindow() {
+  rendererReady = false;
+  clearPendingPing();
   const bounds = computeWindowBounds(hudConfig, screen, { width: WIN_WIDTH, height: WIN_HEIGHT });
 
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: bounds.width,
     height: bounds.height,
     x: bounds.x,
@@ -197,48 +350,120 @@ function createWindow() {
       contextIsolation: true,
       sandbox: true,
       backgroundThrottling: false,
-      paintWhenInitiallyHidden: false
+      paintWhenInitiallyHidden: true
     }
   });
+  mainWindow = win;
 
   if (!displayListenersBound) {
     displayListenersBound = true;
-    screen.on('display-removed', updateWindowPosition);
-    screen.on('display-metrics-changed', updateWindowPosition);
-    screen.on('display-added', updateWindowPosition);
+    screen.on('display-removed', () => scheduleDisplayRecovery('display-removed'));
+    screen.on('display-metrics-changed', () => scheduleDisplayRecovery('display-metrics-changed'));
+    screen.on('display-added', () => scheduleDisplayRecovery('display-added'));
   }
 
-  mainWindow.setAlwaysOnTop(true, 'screen-saver');
-  try { mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch (e) {}
-  mainWindow.webContents.setBackgroundThrottling(false);
+  if (!systemListenersBound) {
+    systemListenersBound = true;
+    try {
+      powerMonitor?.on?.('resume', () => schedulePowerRecovery('resume'));
+      powerMonitor?.on?.('unlock-screen', () => schedulePowerRecovery('unlock-screen'));
+    } catch (e) {}
+    try {
+      app.on('child-process-gone', (_event, details) => {
+        if (isQuitting) return;
+        const type = details?.type || 'unknown';
+        const reason = details?.reason || 'unknown';
+        hudLog(`child-process-gone type=${type} reason=${reason}`);
+        if (type === 'GPU') {
+          // On Windows, transparent BrowserWindows frequently lose DWM alpha composition after GPU reset
+          surfaceGuard.requestRecreate('gpu-process-gone');
+        }
+      });
+    } catch (e) {}
+  }
 
-  mainWindow.once('ready-to-show', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.showInactive();
+  win.setAlwaysOnTop(true, 'screen-saver');
+  try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch (e) {}
+  win.webContents.setBackgroundThrottling(false);
+
+  win.once('ready-to-show', () => {
+    if (mainWindow === win && !win.isDestroyed()) {
+      win.showInactive();
+      surfaceGuard.ensureVisibleAndOnTop({ forceReassert: true });
+    }
   });
 
-  mainWindow.webContents.once('did-finish-load', () => {
+  win.webContents.once('did-finish-load', () => {
     setTimeout(() => {
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
-        mainWindow.showInactive();
+      if (mainWindow === win && !win.isDestroyed() && !win.isVisible()) {
+        win.showInactive();
+        surfaceGuard.ensureVisibleAndOnTop({ forceReassert: true });
       }
     }, 300);
   });
 
-  mainWindow.loadFile(path.join(__dirname, 'index.html'));
-
-  mainWindow.webContents.on('did-finish-load', () => {
+  win.webContents.on('did-finish-load', () => {
+    if (mainWindow !== win || win.isDestroyed()) return;
+    rendererReady = true;
     applyIgnoreMouseEvents();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send(CHANNELS.CONFIG_UPDATED, hudConfig);
-      while (pendingPushedEvents.length > 0) {
-        const queued = pendingPushedEvents.shift();
-        forwardEventItem(queued);
-      }
+    surfaceGuard.ensureVisibleAndOnTop({ forceReassert: true });
+    try {
+      win.webContents.send(CHANNELS.CONFIG_UPDATED, hudConfig);
+    } catch (e) {}
+    while (pendingPushedEvents.length > 0 && mainWindow === win && !win.isDestroyed()) {
+      const queued = pendingPushedEvents.shift();
+      forwardEventItem(queued);
     }
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (isQuitting || mainWindow !== win) return;
+    const reason = details?.reason || 'unknown';
+    hudLog(`render-process-gone reason=${reason} exitCode=${details?.exitCode}`);
+    rendererReady = false;
+    surfaceGuard.requestRecreate(`render-process-gone:${reason}`);
+  });
+
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription) => {
+    if (isQuitting || mainWindow !== win) return;
+    hudLog(`did-fail-load code=${errorCode} desc=${errorDescription}`);
+    rendererReady = false;
+    surfaceGuard.requestRecreate(`did-fail-load:${errorCode}`);
+  });
+
+  win.on('unresponsive', () => {
+    if (isQuitting || mainWindow !== win) return;
+    hudLog('window unresponsive');
+    if (unresponsiveTimer) clearTimeout(unresponsiveTimer);
+    unresponsiveTimer = setTimeout(() => {
+      unresponsiveTimer = null;
+      if (!isQuitting && mainWindow === win) {
+        surfaceGuard.requestRecreate('window-unresponsive');
+      }
+    }, 4000);
+  });
+
+  win.on('responsive', () => {
+    if (unresponsiveTimer) {
+      clearTimeout(unresponsiveTimer);
+      unresponsiveTimer = null;
+    }
+  });
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+      rendererReady = false;
+      clearPendingPing();
+    }
+    if (unresponsiveTimer) {
+      clearTimeout(unresponsiveTimer);
+      unresponsiveTimer = null;
+    }
+  });
+
+  win.loadFile(path.join(__dirname, 'index.html')).catch((err) => {
+    hudLog(`loadFile failed: ${err?.message ?? err}`);
   });
 
   bindDragIpcOnce();
@@ -252,13 +477,20 @@ function createWindow() {
 
 function startParentWatchdog() {
   if (!PARENT_PID || parentWatchTimer) return;
+  let missCount = 0;
   parentWatchTimer = setInterval(() => {
-    if (!isPidAlive(PARENT_PID)) {
-      isPolling = false;
-      clearInterval(parentWatchTimer);
-      parentWatchTimer = null;
-      try { app.quit(); } catch (e) {}
+    if (isPidAlive(PARENT_PID)) {
+      missCount = 0;
+      return;
     }
+    missCount += 1;
+    if (missCount < 3) return;
+    hudLog(`parent pid ${PARENT_PID} gone (${missCount} consecutive misses), quitting`);
+    isQuitting = true;
+    isPolling = false;
+    clearInterval(parentWatchTimer);
+    parentWatchTimer = null;
+    try { app.quit(); } catch (e) {}
   }, 5000);
 }
 
@@ -274,17 +506,21 @@ let isPolling = false;
 
 function handlePushedEvent(item) {
   if (!item || typeof item !== 'object') return;
+  if (!seqDeduper.accept(item)) return;
   if (typeof item.seq === 'number') {
-    if (item.seq <= lastPushedSeq) return;
     lastPushedSeq = item.seq;
     lastCounter = Math.max(lastCounter, item.seq);
   }
-  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoadingMainFrame()) {
+  const healthy = surfaceGuard.isWindowHealthy();
+  if (healthy && rendererReady && !mainWindow.webContents.isLoadingMainFrame()) {
     forwardEventItem(item);
   } else {
     pendingPushedEvents.push(item);
     if (pendingPushedEvents.length > 50) {
       pendingPushedEvents.shift();
+    }
+    if (!healthy) {
+      surfaceGuard.requestRecreate('pushed-event-unhealthy-window');
     }
   }
 }
@@ -514,38 +750,70 @@ async function startEventPolling() {
 }
 
 function forwardEventItem(item) {
-  if (!mainWindow || mainWindow.isDestroyed() || !item) return;
+  if (!item) return;
 
-  if (item.kind === 'workStatus' && item.payload?.state) {
-    mainWindow.webContents.send(CHANNELS.EVENT, {
-      type: 'workStatus',
-      state: item.payload.state,
-      task: item.payload.task || null,
-      timestamp: item.ts || Date.now()
-    });
-    return;
-  }
-
-  if (item.kind === 'notify' && item.payload?.event) {
-    const frameTs = Number(item.ts || 0);
-    const isStale = frameTs > 0 && Date.now() - frameTs > 60 * 1000;
-    if (!isStale) {
-      mainWindow.webContents.send(CHANNELS.EVENT, {
-        type: 'notify',
-        event: item.payload.event,
-        timestamp: item.ts || Date.now()
-      });
+  if (item.kind === 'testBubble' && item.payload) {
+    if (!surfaceGuard.ensureVisibleAndOnTop({ forceReassert: true })) {
+      pendingPushedEvents.push(item);
+      if (pendingPushedEvents.length > 50) pendingPushedEvents.shift();
+      return;
+    }
+    try {
+      mainWindow.webContents.send(CHANNELS.EVENT, item.payload);
+    } catch (e) {
+      surfaceGuard.requestRecreate('forward-test-send-failed');
     }
     return;
   }
 
-  if (item.kind === 'waitingStatus' && item.payload) {
-    mainWindow.webContents.send(CHANNELS.EVENT, {
+  let ipcPayload = null;
+  if (item.kind === 'workStatus' && item.payload?.state) {
+    ipcPayload = {
+      type: 'workStatus',
+      state: item.payload.state,
+      task: item.payload.task || null,
+      timestamp: item.ts || Date.now()
+    };
+  } else if (item.kind === 'notify' && item.payload?.event) {
+    const frameTs = Number(item.ts || 0);
+    const isStale = frameTs > 0 && Date.now() - frameTs > 60 * 1000;
+    if (!isStale) {
+      ipcPayload = {
+        type: 'notify',
+        event: item.payload.event,
+        timestamp: item.ts || Date.now()
+      };
+    }
+  } else if (item.kind === 'waitingStatus' && item.payload) {
+    ipcPayload = {
       type: 'waitingStatus',
       count: item.payload.count ?? 0,
       items: Array.isArray(item.payload.items) ? item.payload.items : [],
       timestamp: item.ts || Date.now()
-    });
+    };
+  }
+
+  if (!ipcPayload) return;
+
+  const nowTs = Date.now();
+  const wasLongIdle = lastEventDeliveredAt > 0 && nowTs - lastEventDeliveredAt >= 5 * 60 * 1000;
+
+  if (!surfaceGuard.ensureVisibleAndOnTop({ forceReassert: wasLongIdle })) {
+    pendingPushedEvents.push(item);
+    if (pendingPushedEvents.length > 50) pendingPushedEvents.shift();
+    return;
+  }
+
+  try {
+    mainWindow.webContents.send(CHANNELS.EVENT, ipcPayload);
+    lastEventDeliveredAt = nowTs;
+    if (wasLongIdle) {
+      probeRendererLiveness('post-idle-event');
+    }
+  } catch (e) {
+    pendingPushedEvents.push(item);
+    if (pendingPushedEvents.length > 50) pendingPushedEvents.shift();
+    surfaceGuard.requestRecreate('forward-send-failed');
   }
 }
 
@@ -623,9 +891,7 @@ if (!gotSingleInstanceLock) {
 } else {
   app.on('second-instance', () => {
     try {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.show();
-      }
+      surfaceGuard.ensureVisibleAndOnTop({ forceReassert: true });
     } catch (e) {}
   });
 
@@ -640,10 +906,28 @@ if (!gotSingleInstanceLock) {
 }
 
 app.on('before-quit', () => {
+  isQuitting = true;
   isPolling = false;
+  clearPendingPing();
   if (parentWatchTimer) {
     clearInterval(parentWatchTimer);
     parentWatchTimer = null;
+  }
+  if (displayDebounceTimer) {
+    clearTimeout(displayDebounceTimer);
+    displayDebounceTimer = null;
+  }
+  if (powerResumeTimer) {
+    clearTimeout(powerResumeTimer);
+    powerResumeTimer = null;
+  }
+  if (recreateTimer) {
+    clearTimeout(recreateTimer);
+    recreateTimer = null;
+  }
+  if (unresponsiveTimer) {
+    clearTimeout(unresponsiveTimer);
+    unresponsiveTimer = null;
   }
   if (dragSaveTimer) {
     clearTimeout(dragSaveTimer);
@@ -654,6 +938,7 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
+  if (isRecreatingWindow && !isQuitting) return;
   isPolling = false;
   if (process.platform !== 'darwin') app.quit();
 });

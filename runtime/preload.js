@@ -6,8 +6,16 @@ const CHANNELS = {
   CONFIG_UPDATED: 'dsh-hud:config-updated',
   EVENT: 'dsh-hud:event',
   DRAG_MOVE: 'dsh-hud:window-drag-move',
-  DRAG_END: 'dsh-hud:window-drag-end'
+  DRAG_END: 'dsh-hud:window-drag-end',
+  PING: 'dsh-hud:ping',
+  PONG: 'dsh-hud:pong'
 };
+
+ipcRenderer.on(CHANNELS.PING, (_event, pingId) => {
+  try {
+    ipcRenderer.send(CHANNELS.PONG, pingId);
+  } catch (e) {}
+});
 
 contextBridge.exposeInMainWorld('dshHud', {
   onConfigUpdated(callback) {
