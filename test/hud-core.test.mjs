@@ -1008,3 +1008,78 @@ test('createControlServer exposes authenticated GET /api/health', async () => {
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('createEventStore handles DSH 0.3.0 object turn/end reasons and subagent activation meta/text', () => {
+  const store = createEventStore({ maxEvents: 60 });
+
+  // 1. DSH 0.3.0 subagent tool/result puts { kind: 'activation', name } in data.meta and text 'started subagent <name>'
+  const root = { id: 'root-030', header: {} };
+  const child = { id: 'child-030', header: { origin: 'subagent', parentSession: 'root-030' } };
+
+  store.handleSessionEvent(root, { type: 'turn/start', data: { turn: 1 } });
+  const subRes = store.handleSessionEvent(root, {
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 1,
+      meta: { kind: 'activation', name: 'inspector-030' },
+      message: {
+        role: 'tool',
+        toolCallId: 'call-sub-030',
+        content: [{ type: 'text', text: 'started subagent inspector-030' }]
+      }
+    }
+  });
+  assert.equal(subRes.some((e) => e.kind === 'workStatus' && e.payload.state === 'result'), false);
+
+  store.handleSessionEvent(child, { type: 'turn/start', data: { turn: 1 } });
+  const abortEnd = store.handleSessionEvent(child, {
+    type: 'turn/end',
+    data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }
+  });
+  assert.equal(abortEnd.find((e) => e.kind === 'notify').payload.event.data.text, '子代理 inspector-030 已中止');
+
+  const childErr = { id: 'child-030-err', header: { origin: 'subagent', name: 'worker-err' } };
+  store.handleSessionEvent(childErr, { type: 'turn/start', data: { turn: 1 } });
+  const errEnd = store.handleSessionEvent(childErr, {
+    type: 'turn/end',
+    data: { turn: 1, reason: { kind: 'error', error: { message: 'boom', code: 'UNKNOWN' } } }
+  });
+  assert.equal(errEnd.find((e) => e.kind === 'notify').payload.event.data.text, '子代理 worker-err 执行出错');
+
+  // 2. Text-only fallback ("started subagent <name>") without meta
+  const childText = { id: 'child-030-text', header: { origin: 'subagent', parentSession: 'root-030' } };
+  store.handleSessionEvent(root, {
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 2,
+      message: {
+        role: 'tool',
+        toolCallId: 'call-sub-text',
+        content: [{ type: 'text', text: 'started subagent text-agent' }]
+      }
+    }
+  });
+  store.handleSessionEvent(childText, { type: 'turn/start', data: { turn: 1 } });
+  const blockedEnd = store.handleSessionEvent(childText, {
+    type: 'turn/end',
+    data: { turn: 1, reason: { kind: 'blocked' } }
+  });
+  assert.equal(blockedEnd.find((e) => e.kind === 'notify').payload.event.data.text, '子代理 text-agent 已拒绝');
+
+  // 3. Continued timed user-question clears when turn/end has object reason { kind: 'aborted' } or { kind: 'error' }
+  const waitId = store.beginUserQuestionWait(
+    'root-030',
+    { questions: [{ id: 'q1', question: 'Pick one' }], wait: { callId: 'call-q-030', timed: true } },
+    { fromWaterfall: true }
+  );
+  store.markWaitContinued(waitId);
+  assert.equal(store.waitingCount, 1);
+
+  store.handleSessionEvent(root, {
+    type: 'turn/end',
+    data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } }
+  });
+  assert.equal(store.waitingCount, 0);
+});

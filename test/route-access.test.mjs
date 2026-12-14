@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import hudCore from '../lib/hud-core.cjs';
-import { inject, checkRequestAccess, registerHudRoutes, createHudEventPusher, createHudSupervisor } from '../lib/index.js';
+import { inject, checkRequestAccess, checkRouteAccess, buildAdmissionFacts, registerHudRoutes, createHudEventPusher, createHudSupervisor } from '../lib/index.js';
 
 const { createEventStore, createControlServer, DEFAULT_CONFIG } = hudCore;
 
@@ -295,4 +295,99 @@ test('createHudSupervisor auto-respawns after unexpected exit, heals 401/offline
   } finally {
     sup.dispose();
   }
+});
+
+test('registerHudRoutes supports DSH >= 0.2.3/0.3.0 connection.admit and WebServer auth:required peer', async () => {
+  const registered = [];
+  const admittedFacts = [];
+  const ctx = {
+    webServer: {
+      register(entry) {
+        registered.push(entry);
+        return () => {};
+      }
+    },
+    connection: {
+      admit() {
+        throw new Error('cannot get property "connection.authentication" without inject');
+      }
+    },
+    inject(deps, cb) {
+      assert.deepEqual(deps, ['connection', 'connection.authentication']);
+      const scopedCtx = {
+        connection: {
+          admit(facts) {
+            admittedFacts.push(facts);
+            if (facts.headers['x-reject'] === '401') return { rejection: 401 };
+            if (facts.headers.origin === 'https://evil.example') return { rejection: 403 };
+            return { peer: { principal: { kind: 'owner' }, signal: { aborted: false } } };
+          }
+        }
+      };
+      const cleanup = cb(scopedCtx);
+      return { dispose: () => cleanup?.() };
+    },
+    effect(fn) {
+      return fn();
+    },
+    logger: { warn() {} }
+  };
+
+  const store = createEventStore({ maxEvents: 10 });
+  const ok = registerHudRoutes(ctx, {
+    controlPort: 56199,
+    getControlToken: () => 'secret-hud-token',
+    eventStore: store,
+    subscribers: new Set()
+  });
+
+  assert.equal(ok, true);
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].auth, 'required');
+  const handler = registered[0].handler;
+
+  // 1. DSH 0.3.0 WebServer passes admitted peer directly
+  const peerRes = createMockRes();
+  await handler(
+    { url: '/dsh-hud/control-info', method: 'GET', headers: { host: '127.0.0.1:63554' } },
+    peerRes,
+    { principal: { kind: 'owner' }, signal: { aborted: false } }
+  );
+  assert.equal(peerRes.statusCode, 200);
+  assert.deepEqual(JSON.parse(peerRes.body), { port: 56199, token: 'secret-hud-token' });
+
+  // 2. Aborted peer is rejected 401
+  const abortedPeerRes = createMockRes();
+  await handler(
+    { url: '/dsh-hud/control-info', method: 'GET', headers: {} },
+    abortedPeerRes,
+    { principal: { kind: 'owner' }, signal: { aborted: true } }
+  );
+  assert.equal(abortedPeerRes.statusCode, 401);
+
+  // 3. Without peer (0.2.3 style), falls back to scoped connection.admit(facts)
+  const deniedRes = createMockRes();
+  await handler({ url: '/dsh-hud/state', method: 'GET', headers: { host: '127.0.0.1:5000', 'x-reject': '401' } }, deniedRes);
+  assert.equal(deniedRes.statusCode, 401);
+
+  const crossOriginRes = createMockRes();
+  await handler({ url: '/dsh-hud/state', method: 'GET', headers: { host: '127.0.0.1:5000', origin: 'https://evil.example' } }, crossOriginRes);
+  assert.equal(crossOriginRes.statusCode, 403);
+
+  const admitRes = createMockRes();
+  await handler({ url: '/dsh-hud/control-info', method: 'GET', headers: { host: '127.0.0.1:5000' } }, admitRes);
+  assert.equal(admitRes.statusCode, 200);
+  assert.equal(admittedFacts[admittedFacts.length - 1].url, 'http://127.0.0.1:5000/dsh-hud/control-info');
+});
+
+test('checkRouteAccess and buildAdmissionFacts fail closed on missing or throwing admit', () => {
+  assert.equal(checkRouteAccess({ url: '/dsh-hud/state' }, {}), 503);
+  assert.equal(checkRouteAccess({ url: '/dsh-hud/state' }, { admit: () => { throw new Error('boom'); } }), 403);
+  assert.equal(checkRouteAccess({ url: '/dsh-hud/state' }, { admit: () => undefined }), 403);
+  assert.equal(
+    checkRouteAccess({ url: '/dsh-hud/state' }, { admit: () => ({ peer: { signal: { aborted: true } } }) }),
+    401
+  );
+  const facts = buildAdmissionFacts({ method: 'GET', url: '/dsh-hud/control-info', headers: { host: '127.0.0.1:63554' } });
+  assert.equal(facts.url, 'http://127.0.0.1:63554/dsh-hud/control-info');
 });
